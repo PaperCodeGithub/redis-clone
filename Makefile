@@ -1,15 +1,16 @@
 CC      := gcc
-CFLAGS  := -std=c11 -O2 -Wall -Wextra -Iinclude
-SRCS    := src/main.c src/command.c src/registry.c src/store.c src/util.c
+CFLAGS  := -std=c11 -O2 -Wall -Wextra -Ihead
+LDFLAGS := -pthread
+SRCS    := main.c src/command.c src/registry.c src/store.c src/util.c src/resp.c src/tcp_server.c
 OBJS    := $(SRCS:.c=.o)
 TARGET  := mini_redis
 
 all: $(TARGET)
 
 $(TARGET): $(OBJS)
-	$(CC) $(CFLAGS) -o $@ $(OBJS)
+	$(CC) $(CFLAGS) -o $@ $(OBJS) $(LDFLAGS)
 
-src/%.o: src/%.c
+%.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@
 
 clean:

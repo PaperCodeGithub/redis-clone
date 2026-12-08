@@ -266,3 +266,183 @@ int execute(DBRegistry *reg, char *line) {
 
     return 1;
 }
+int execute_resp(DBRegistry *reg, int argc, char **argv, RespBuf *out, int *should_close) {
+    if (should_close) *should_close = 0;
+    if (argc <= 0 || !argv || !argv[0]) return 0;
+
+    char *cmd = dup_str(argv[0]);
+    if (!cmd) return resp_write_error(out, "out of memory");
+    str_upper(cmd);
+
+    Store *s = reg->active;
+    int rc = 0;
+
+    if (strcmp(cmd, "QUIT") == 0) {
+        if (should_close) *should_close = 1;
+        rc = resp_write_simple(out, "OK");
+    } else if (strcmp(cmd, "PING") == 0) {
+        if (argc == 2) rc = resp_write_bulk(out, argv[1]);
+        else rc = resp_write_simple(out, "PONG");
+    } else if (strcmp(cmd, "COMMAND") == 0) {
+        rc = resp_write_array_hdr(out, 0);
+    } else if (strcmp(cmd, "CREATE") == 0) {
+        if (argc != 3) {
+            rc = resp_write_error(out, "usage: CREATE <table_name> <bucket_size>");
+        } else {
+            char *end = NULL;
+            errno = 0;
+            unsigned long long sz = strtoull(argv[2], &end, 10);
+            if (errno != 0 || end == argv[2] || *end != '\0' || sz == 0 || sz > MAX_TABLE_SIZE) {
+                rc = resp_write_error(out, "invalid bucket size");
+            } else if (registry_find(reg, argv[1])) {
+                rc = resp_write_error(out, "table already exists");
+            } else {
+                Store *created = store_create(argv[1], (size_t)sz);
+                if (!created) {
+                    rc = resp_write_error(out, "out of memory");
+                } else {
+                    registry_add(reg, created);
+                    rc = resp_write_simple(out, "OK");
+                }
+            }
+        }
+    } else if (strcmp(cmd, "USE") == 0) {
+        if (argc != 2) {
+            rc = resp_write_error(out, "usage: USE <table_name>");
+        } else {
+            Store *target = registry_find(reg, argv[1]);
+            if (!target) rc = resp_write_error(out, "no such table");
+            else {
+                reg->active = target;
+                rc = resp_write_simple(out, "OK");
+            }
+        }
+    } else if (strcmp(cmd, "DROP") == 0) {
+        if (argc != 2) {
+            rc = resp_write_error(out, "usage: DROP <table_name>");
+        } else if (strcmp(argv[1], "default") == 0) {
+            rc = resp_write_error(out, "cannot drop 'default' table");
+        } else if (registry_drop(reg, argv[1])) {
+            rc = resp_write_simple(out, "OK");
+        } else {
+            rc = resp_write_error(out, "no such table");
+        }
+    } else if (strcmp(cmd, "SET") == 0) {
+        if (argc < 3) {
+            rc = resp_write_error(out, "wrong number of arguments for 'set' command");
+        } else {
+            store_set(s, argv[1], argv[2]);
+            rc = resp_write_simple(out, "OK");
+        }
+    } else if (strcmp(cmd, "GET") == 0) {
+        if (argc != 2) {
+            rc = resp_write_error(out, "wrong number of arguments for 'get' command");
+        } else {
+            const char *val = store_get(s, argv[1]);
+            rc = val ? resp_write_bulk(out, val) : resp_write_null(out);
+        }
+    } else if (strcmp(cmd, "DEL") == 0) {
+        if (argc < 2) {
+            rc = resp_write_error(out, "wrong number of arguments for 'del' command");
+        } else {
+            long long deleted = 0;
+            for (int i = 1; i < argc; i++) deleted += store_del(s, argv[i]);
+            rc = resp_write_integer(out, deleted);
+        }
+    } else if (strcmp(cmd, "EXISTS") == 0) {
+        if (argc < 2) {
+            rc = resp_write_error(out, "wrong number of arguments for 'exists' command");
+        } else {
+            long long found = 0;
+            for (int i = 1; i < argc; i++) {
+                if (store_get(s, argv[i]) != NULL) found++;
+            }
+            rc = resp_write_integer(out, found);
+        }
+    } else if (strcmp(cmd, "MSET") == 0) {
+        if (argc < 3 || (argc - 1) % 2 != 0) {
+            rc = resp_write_error(out, "wrong number of arguments for 'mset' command");
+        } else {
+            for (int i = 1; i + 1 < argc; i += 2) {
+                store_set(s, argv[i], argv[i + 1]);
+            }
+            rc = resp_write_simple(out, "OK");
+        }
+    } else if (strcmp(cmd, "MGET") == 0) {
+        if (argc < 2) {
+            rc = resp_write_error(out, "wrong number of arguments for 'mget' command");
+        } else {
+            rc = resp_write_array_hdr(out, argc - 1);
+            for (int i = 1; i < argc && rc == 0; i++) {
+                const char *val = store_get(s, argv[i]);
+                rc = val ? resp_write_bulk(out, val) : resp_write_null(out);
+            }
+        }
+    } else if (strcmp(cmd, "INCR") == 0 || strcmp(cmd, "DECR") == 0) {
+        if (argc != 2) {
+            rc = resp_write_error(out, "wrong number of arguments");
+        } else {
+            long long delta = (strcmp(cmd, "INCR") == 0) ? 1 : -1;
+            const char *existing = store_get(s, argv[1]);
+            long long num = 0;
+            if (existing && !parse_int64(existing, &num)) {
+                rc = resp_write_error(out, "value is not an integer or out of range");
+            } else {
+                num += delta;
+                char buf[32];
+                snprintf(buf, sizeof(buf), "%lld", num);
+                store_set(s, argv[1], buf);
+                rc = resp_write_integer(out, num);
+            }
+        }
+    } else if (strcmp(cmd, "APPEND") == 0) {
+        if (argc != 3) {
+            rc = resp_write_error(out, "wrong number of arguments for 'append' command");
+        } else {
+            const char *existing = store_get(s, argv[1]);
+            if (!existing) {
+                store_set(s, argv[1], argv[2]);
+                rc = resp_write_integer(out, (long long)strlen(argv[2]));
+            } else {
+                size_t l1 = strlen(existing), l2 = strlen(argv[2]);
+                char *comb = malloc(l1 + l2 + 1);
+                if (!comb) {
+                    rc = resp_write_error(out, "out of memory");
+                } else {
+                    memcpy(comb, existing, l1);
+                    memcpy(comb + l1, argv[2], l2 + 1);
+                    store_set(s, argv[1], comb);
+                    free(comb);
+                    rc = resp_write_integer(out, (long long)(l1 + l2));
+                }
+            }
+        }
+    } else if (strcmp(cmd, "STRLEN") == 0) {
+        if (argc != 2) {
+            rc = resp_write_error(out, "wrong number of arguments for 'strlen' command");
+        } else {
+            const char *val = store_get(s, argv[1]);
+            rc = resp_write_integer(out, val ? (long long)strlen(val) : 0);
+        }
+    } else if (strcmp(cmd, "DBSIZE") == 0) {
+        rc = resp_write_integer(out, (long long)s->count);
+    } else if (strcmp(cmd, "FLUSHDB") == 0) {
+        store_flush(s);
+        rc = resp_write_simple(out, "OK");
+    } else if (strcmp(cmd, "KEYS") == 0) {
+        size_t total = s->count;
+        rc = resp_write_array_hdr(out, (int)total);
+        for (size_t i = 0; i < s->size && rc == 0; i++) {
+            for (Entry *e = s->buckets[i]; e != NULL && rc == 0; e = e->next) {
+                rc = resp_write_bulk(out, e->key);
+            }
+        }
+    } else {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "unknown command '%s'", cmd);
+        rc = resp_write_error(out, msg);
+    }
+
+    free(cmd);
+    return rc;
+}
